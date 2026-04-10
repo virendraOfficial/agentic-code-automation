@@ -140,7 +140,33 @@ async function extractOrgContext(task) {
     }
   }
 
-  // 6. Identify missing info
+  // 6. Extract structured remarks (key: value pairs in task description)
+  const remarks = {};
+  const plainText = task.text_content || task.description || '';
+  const remarksMatch = plainText.match(/remarks?:?\s*\n([\s\S]*?)(?:\n\n|\n(?=[A-Z][a-z])|$)/i);
+  if (remarksMatch) {
+    const lines = remarksMatch[1].split('\n');
+    for (const line of lines) {
+      const kv = line.match(/^\s*([\w-]+)\s*:\s*(.+)$/);
+      if (kv) {
+        remarks[kv[1].toLowerCase().replace(/-/g, '_')] = kv[2].trim();
+      }
+    }
+  }
+  context.remarks = remarks;
+
+  // Pre-fill dataSource if specified in remarks
+  if (remarks.data_source) {
+    context.dataSource = {
+      source: remarks.data_source,
+      endpoint: remarks.endpoint || null,
+      keyFields: remarks.key_fields ? remarks.key_fields.split(',').map(f => f.trim()) : [],
+      aggregation: remarks.aggregation || null,
+      fromRemarks: true,
+    };
+  }
+
+  // 7. Identify missing info
   if (!context.org) context.needsClarification.push('Which client/org is affected?');
   if (context.environment === 'unknown') context.needsClarification.push('Is this production or staging?');
   if (Object.keys(context.entityIds).length === 0) context.needsClarification.push('What are the entity IDs? (order, shipment, indent, etc.)');

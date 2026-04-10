@@ -3,9 +3,13 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const config = require('./config');
+const convLog = require('./conversation-log');
 
 let bot = null;
 let chatId = config.telegram.chatId;
+
+// Track when the bot started — ignore stale Telegram callbacks from before this time
+const botStartEpoch = Math.floor(Date.now() / 1000);
 
 function init() {
   bot = new TelegramBot(config.telegram.botToken, { polling: true });
@@ -69,6 +73,14 @@ function init() {
 }
 
 async function handleCallback(query) {
+  // Ignore stale callbacks from before this bot session (prevents ghost approvals on restart)
+  const callbackTime = query.message?.date || 0;
+  if (callbackTime < botStartEpoch) {
+    console.log(`[telegram] Ignoring stale callback (msg date ${callbackTime} < bot start ${botStartEpoch})`);
+    await bot.answerCallbackQuery(query.id, { text: 'Expired — bot restarted. Re-assign the task.' });
+    return;
+  }
+
   const data = query.data;
   const messageId = query.message.message_id;
 
@@ -77,6 +89,7 @@ async function handleCallback(query) {
 
   if (data.startsWith('approve_task_')) {
     const taskId = data.replace('approve_task_', '');
+    convLog.append(taskId, 'BUTTON', 'Approve Task');
     fs.writeFileSync(responsePath, JSON.stringify({ action: 'approve', taskId }));
     await bot.answerCallbackQuery(query.id, { text: 'Approved!' });
     await bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
@@ -90,6 +103,7 @@ async function handleCallback(query) {
 
   } else if (data.startsWith('reject_task_')) {
     const taskId = data.replace('reject_task_', '');
+    convLog.append(taskId, 'BUTTON', 'Reject Task');
     fs.writeFileSync(responsePath, JSON.stringify({ action: 'reject', taskId }));
     await bot.answerCallbackQuery(query.id, { text: 'Rejected' });
     await bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
@@ -102,6 +116,7 @@ async function handleCallback(query) {
 
   } else if (data.startsWith('approve_plan_')) {
     const taskId = data.replace('approve_plan_', '');
+    convLog.append(taskId, 'BUTTON', 'Approve Plan');
     fs.writeFileSync(responsePath, JSON.stringify({ action: 'approve_plan', taskId }));
     await bot.answerCallbackQuery(query.id, { text: 'Plan approved!' });
     await bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
@@ -111,6 +126,7 @@ async function handleCallback(query) {
 
   } else if (data.startsWith('reject_plan_')) {
     const taskId = data.replace('reject_plan_', '');
+    convLog.append(taskId, 'BUTTON', 'Reject Plan');
     fs.writeFileSync(responsePath, JSON.stringify({ action: 'reject_plan', taskId }));
     await bot.answerCallbackQuery(query.id, { text: 'Plan rejected' });
     await bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
@@ -120,6 +136,7 @@ async function handleCallback(query) {
 
   } else if (data.startsWith('edit_plan_')) {
     const taskId = data.replace('edit_plan_', '');
+    convLog.append(taskId, 'BUTTON', 'Edit Plan');
     fs.writeFileSync(responsePath, JSON.stringify({ action: 'edit_plan', taskId }));
     await bot.answerCallbackQuery(query.id, { text: 'Send your changes as a reply' });
 
@@ -827,6 +844,13 @@ function handleTextReply(msg) {
   if (!msg.text) return;
   if (msg.text.startsWith('/')) return; // ignore commands
 
+  // Log incoming user message to conversation log
+  const state = require('./state-manager');
+  const active = state.getActiveTask();
+  if (active?.taskId) {
+    convLog.append(active.taskId, 'USER', msg.text);
+  }
+
   // If no pending reply context, treat as free-form instruction to team-lead
   if (!pendingReplyContext) {
     handleFreeformMessage(msg);
@@ -982,6 +1006,13 @@ async function askBranch(service, messageId) {
 }
 
 async function sendMessage(text, options = {}) {
+  // Log outgoing message to conversation log
+  const state = require('./state-manager');
+  const active = state.getActiveTask();
+  if (active?.taskId) {
+    convLog.append(active.taskId, 'SYSTEM', text);
+  }
+
   try {
     return await bot.sendMessage(chatId, text, { parse_mode: 'Markdown', ...options });
   } catch (err) {

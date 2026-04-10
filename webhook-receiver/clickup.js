@@ -175,6 +175,99 @@ function generateSessionId() {
   });
 }
 
+// --- Session Ledger ---
+// Named by taskId + sanitized task name for human-readable filenames.
+
+function getLedgerPath(taskId) {
+  const ledgerDir = path.join(config.paths.taskQueue, 'ledger');
+
+  // Check if a ledger already exists for this taskId (any slug variant)
+  try {
+    const existing = fs.readdirSync(ledgerDir).find(f => f.startsWith(taskId) && f.endsWith('.md'));
+    if (existing) return path.join(ledgerDir, existing);
+  } catch (e) {}
+
+  // Build new ledger name from task data
+  let ledgerName = taskId;
+  try {
+    for (const dir of ['approved', 'in-progress', 'pending', 'completed']) {
+      const f = path.join(config.paths.taskQueue, dir, `${taskId}.json`);
+      if (fs.existsSync(f)) {
+        const td = JSON.parse(fs.readFileSync(f, 'utf8'));
+        if (td.name) {
+          const slug = td.name.replace(/[^a-zA-Z0-9-_ ]/g, '').replace(/\s+/g, '-').substring(0, 60).toLowerCase();
+          ledgerName = `${taskId}-${slug}`;
+        }
+        break;
+      }
+    }
+  } catch (e) {}
+  return path.join(ledgerDir, `${ledgerName}.md`);
+}
+
+// --- Auto-resume on -p exit ---
+// Simple: if agent isn't done or waiting for human, resume it.
+// The agent reads its session ledger to know what's already done.
+
+const TERMINAL_STATUSES = new Set(['completed', 'stopped', 'error']);
+const HUMAN_BLOCKED_STATUSES = new Set(['waiting_for_input', 'waiting_for_approval', 'waiting_for_credentials']);
+const MAX_RESUMES = 20;
+const resumeCounts = {}; // { taskId: count }
+
+function maybeAutoResume(taskId, logStream) {
+  setTimeout(() => {
+    const state = require('./state-manager');
+    const taskState = state.getTaskState(taskId);
+    const status = taskState?.status || 'unknown';
+
+    // Stop signals
+    if (state.getSignal(taskId, 'stop') || state.getSignal(taskId, 'pause')) {
+      console.log(`[resume] ${taskId}: signal stop/pause — halted`);
+      return;
+    }
+
+    // Terminal — done
+    if (TERMINAL_STATUSES.has(status)) {
+      console.log(`[resume] ${taskId}: status="${status}" — finished`);
+      resumeCounts[taskId] = 0;
+      return;
+    }
+
+    // Waiting for human — don't burn tokens polling
+    if (HUMAN_BLOCKED_STATUSES.has(status)) {
+      console.log(`[resume] ${taskId}: status="${status}" — waiting for human`);
+      return;
+    }
+
+    // Safety cap
+    const count = (resumeCounts[taskId] || 0) + 1;
+    if (count > MAX_RESUMES) {
+      console.log(`[resume] ${taskId}: hit ${MAX_RESUMES} resumes — alerting user`);
+      const telegram = require('./telegram');
+      telegram.sendMessage(`⚠️ Agent for ${taskId} hit ${MAX_RESUMES} auto-resumes. Check /status.`).catch(() => {});
+      return;
+    }
+    resumeCounts[taskId] = count;
+
+    // Build resume prompt with session ledger + conversation log references
+    const ledgerPath = getLedgerPath(taskId);
+    const convLogPath = path.join(config.paths.taskQueue, 'conversation', `${taskId}.md`);
+    let resumeContext = '';
+    if (fs.existsSync(ledgerPath)) resumeContext += `\nRead your session ledger: ${ledgerPath} — skip [DONE] items.`;
+    if (fs.existsSync(convLogPath)) resumeContext += `\nRead conversation log: ${convLogPath} — check for unprocessed USER messages.`;
+
+    console.log(`[resume] ${taskId}: status="${status}" — auto-resuming (${count}/${MAX_RESUMES})`);
+    logStream.write(`[resume] #${count} status=${status}\n`);
+
+    sendToTeamLead(taskId, `Your previous -p call exited. Resume from where you left off.${resumeContext}`);
+  }, 5000); // 5s delay
+}
+
+// Reset resume count on human interaction
+function resetResumeCount(taskId) {
+  resumeCounts[taskId] = 0;
+}
+
 function spawnTeamLead(taskId, extraContext = '') {
   const skillPath = path.join(process.env.HOME, '.claude/plugins/skills/team-lead/skill.md');
   const contextPath = path.join(config.paths.taskQueue, 'context', `${taskId}.json`);
@@ -186,6 +279,16 @@ function spawnTeamLead(taskId, extraContext = '') {
   const hasSession = existing && existing.sessionId;
 
   if (hasSession) {
+    // Kill ALL previous claude processes for this session (prevent multiple processes)
+    try {
+      const { execSync } = require('child_process');
+      const pids = execSync(`pgrep -f "${existing.sessionId}" 2>/dev/null`, { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+      for (const pid of pids) {
+        try { process.kill(parseInt(pid), 'SIGTERM'); } catch (e) {}
+      }
+      if (pids.length > 0) console.log(`[agent] Killed ${pids.length} previous process(es) for session ${existing.sessionId}`);
+    } catch (e) {} // no processes found
+
     // RESUME existing session — send follow-up message
     console.log(`[agent] Resuming session ${existing.sessionId} for task ${taskId}`);
 
@@ -195,6 +298,8 @@ function spawnTeamLead(taskId, extraContext = '') {
       '-p', message,
       '--resume', existing.sessionId,
       '--dangerously-skip-permissions',
+      '--output-format', 'stream-json',
+      '--verbose',
     ], {
       detached: true,
       cwd: config.paths.teamLeadCwd,
@@ -205,20 +310,61 @@ function spawnTeamLead(taskId, extraContext = '') {
     console.log(`[agent] Resumed session, PID: ${child.pid}`);
     logStream.write(`[resume] session=${existing.sessionId} msg=${message.substring(0, 80)}...\n`);
 
+    // Ensure state reflects the active task (in case state was cleared)
+    const state = require('./state-manager');
+    if (!state.getActiveTask() || state.getActiveTask().taskId !== taskId) {
+      state.updateTaskState(taskId, { status: 'running', teamLeadDetail: 'Resumed with new message' });
+    }
+
+    // Parse stream-json for real-time visibility
+    let resumeBuf = '';
     child.stdout.on('data', (data) => {
-      const msg = data.toString().trim();
-      console.log(`[team-lead] ${msg}`);
-      logStream.write(`[stdout] ${msg}\n`);
+      resumeBuf += data.toString();
+      const lines = resumeBuf.split('\n');
+      resumeBuf = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const evt = JSON.parse(line);
+          if (evt.type === 'tool_use') {
+            const toolName = evt.tool_name || evt.name || '?';
+            const input = evt.input || {};
+            let detail = '';
+            if (toolName === 'Read') detail = input.file_path || '';
+            else if (toolName === 'Grep') detail = `${input.pattern} in ${input.path || '.'}`;
+            else if (toolName === 'Glob') detail = input.pattern || '';
+            else if (toolName === 'Bash') detail = (input.command || '').substring(0, 120);
+            else if (toolName === 'Write' || toolName === 'Edit') detail = input.file_path || '';
+            else if (toolName.startsWith('mcp__code-review-graph__')) detail = `${toolName.replace('mcp__code-review-graph__','')}(${JSON.stringify(input).substring(0,80)})`;
+            else detail = JSON.stringify(input).substring(0, 100);
+            console.log(`[agent:tool] ${toolName}: ${detail}`);
+            logStream.write(`[tool] ${toolName}: ${detail}\n`);
+          } else if (evt.type === 'text' || evt.type === 'assistant') {
+            const text = (evt.text || evt.content || '').substring(0, 200);
+            if (text.trim()) logStream.write(`[text] ${text}\n`);
+          }
+        } catch (e) {
+          if (line.trim().length > 5) logStream.write(`[raw] ${line.substring(0, 200)}\n`);
+        }
+      }
     });
     child.stderr.on('data', (data) => {
       const msg = data.toString().trim();
-      console.error(`[team-lead:err] ${msg}`);
-      logStream.write(`[stderr] ${msg}\n`);
+      if (msg) {
+        console.error(`[team-lead:err] ${msg}`);
+        logStream.write(`[stderr] ${msg}\n`);
+      }
     });
     child.on('exit', (code) => {
       console.log(`[team-lead] Session message completed (code ${code})`);
       logStream.write(`[exit] code=${code}\n`);
-      // Session persists — don't clear taskSessions[taskId]
+      // Don't auto-resume on crash (exit code != 0)
+      if (code !== 0) {
+        console.log(`[resume] ${taskId}: exit code ${code} — not resuming (crash)`);
+        logStream.write(`[resume] skipped — exit code ${code}\n`);
+        return;
+      }
+      maybeAutoResume(taskId, logStream);
     });
 
     child.unref();
@@ -227,6 +373,16 @@ function spawnTeamLead(taskId, extraContext = '') {
   }
 
   // NEW session — first time for this task
+  // Kill any stale claude processes for this task (from previous bot sessions)
+  try {
+    const { execSync } = require('child_process');
+    const pids = execSync(`pgrep -f "claude.*${taskId}" 2>/dev/null`, { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+    for (const pid of pids) {
+      try { process.kill(parseInt(pid), 'SIGTERM'); } catch (e) {}
+    }
+    if (pids.length > 0) console.log(`[agent] Killed ${pids.length} stale process(es) for task ${taskId}`);
+  } catch (e) {}
+
   const sessionId = generateSessionId();
   console.log(`[agent] Creating NEW session ${sessionId} for task ${taskId}`);
 
@@ -242,25 +398,89 @@ function spawnTeamLead(taskId, extraContext = '') {
     }
   }
 
+  const ledgerPath = getLedgerPath(taskId);
+  const convLogPath = path.join(config.paths.taskQueue, 'conversation', `${taskId}.md`);
+
   const prompt = `You are Virendra, the team-lead agent. Your task ID is: ${taskId}.
 
-This is a PERSISTENT SESSION. You will receive follow-up messages from the user via Telegram. Each message continues this conversation — you retain full context from previous messages.
+This is a PERSISTENT SESSION. You will receive follow-up messages via Telegram.
 
-CRITICAL FIRST ACTION: Send a Telegram notification that you have started:
-curl -s -X POST http://localhost:3050/api/telegram/notify -H "Content-Type: application/json" -d '{"text": "Virendra started on task ${taskId}. Reading task details..."}'
+## CONVERSATION LOG — Full Telegram history
 
-Then check for saved context at ~/.claude/task-queue/context/${taskId}.json — if it exists, READ IT FIRST, skip completed steps, and resume from the saved currentStep. If no context, start fresh from Step 1.
+Your conversation log is at: ${convLogPath}
+This file contains EVERY message between you and the user (Telegram), in order:
+  [timestamp] SYSTEM → messages you sent
+  [timestamp] USER → messages the user sent
+  [timestamp] BUTTON → button presses (Approve, Reject, Edit)
 
-Read the task from ~/.claude/task-queue/in-progress/${taskId}.json (or approved/${taskId}.json).
-Follow the team-lead skill instructions in the system prompt exactly.
-At EVERY step transition: send Telegram update + save context + update state + post ClickUp comment.
-Also check ~/.claude/task-queue/instructions/${taskId}/ for queued user instructions at every step.${contextBlock}${extraContext}`;
+READ THIS FILE on every resume and before processing user input.
+The user may have sent MULTIPLE messages while you were processing — check ALL of them.
+Process user messages IN ORDER. Do not skip any.
+If the user asked a question, ANSWER IT before proceeding with your workflow.
+
+## FIRST ACTION — Read your session ledger
+
+Your session ledger is at: ${ledgerPath}
+If it exists, READ IT BEFORE DOING ANYTHING. It lists every action you've already taken.
+Do NOT repeat any line marked [DONE]. Start from the first [PENDING] or [NEXT] item.
+If it doesn't exist, start fresh from Step 0.
+
+## SESSION LEDGER — You MUST maintain this
+
+After EVERY significant action, append a line to ${ledgerPath}:
+  [DONE] <step> — <what you did> — <key output/result>
+
+Examples:
+  [DONE] Step 0 — Identified services: order-manager, notification-manager
+  [DONE] Step 1 — Downloaded attachments, found entity IDs: FL0000736, FL0000732
+  [DONE] Step 4 — Hypothesis: shared mutable template in WhatsappActionHandler.kt
+  [DONE] Step 7 — Posted RCA on ClickUp (comment ID: 90160178570733)
+  [DONE] Step 9 — Plan v1 sent to Telegram (msg_id: 242), waiting for approval
+  [DONE] Step 10 — Apollo spawned, branch: fix/86d2bktqc/whatsapp-handler
+  [DONE] Prometheus — Round 1: REQUEST_CHANGES (P0: missing deep copy in error handler)
+  [DONE] PR — Created PR #56, task moved to in review
+
+When you're about to do something, check the ledger. If it says [DONE], SKIP IT.
+This prevents duplicate RCAs, duplicate plans, duplicate PRs.
+
+The ledger is your source of truth, not your memory. Trust the ledger.
+
+## STATE STATUS — drives auto-resume
+
+When you need human input, set status to a BLOCKING value:
+  - "waiting_for_input" — asked a question
+  - "waiting_for_approval" — sent plan, waiting for approve/reject
+  - "waiting_for_credentials" — need org credentials
+When finished: "completed" or "stopped".
+All other statuses (investigating, planning, implementing) are NON-BLOCKING.
+If your -p call exits with a non-blocking status, you will be auto-resumed in 5 seconds.
+Do NOT auto-proceed without approval — if you're waiting for human input, set the blocking status.
+
+## STEP SEQUENCE ENFORCEMENT — CRITICAL
+
+For debug tasks, you MUST follow this exact order. NO SKIPPING.
+Step 0.1 (known issues) → Step 0 (services) → Step 0.5 (credentials) → Step 1 (attachments) → Step 2 (ES/API) → Step 3 (logs) → Step 3.5 (activity logs) → EVIDENCE GATE → Step 4 (hypothesis) → Step 5 (code)
+
+BEFORE Step 2: you MUST have production credentials. If not in task remarks, ASK IMMEDIATELY via Telegram. Set status "waiting_for_credentials". Do NOT proceed past Step 1 without them.
+
+BEFORE Step 4: you MUST have queried ES for entity state AND fetched activity logs for all entity IDs. If you don't have this evidence, you CANNOT write a hypothesis or open source code.
+
+When user asks "did you check X?" — that means X was NOT done. Go back and do it. Do NOT say "I'll check" and then ask for credentials you should have resolved at Step 0.5.
+
+## Task details
+
+Read from ~/.claude/task-queue/in-progress/${taskId}.json (or approved/${taskId}.json).
+Follow the team-lead skill instructions in the system prompt.
+At every step: update ledger + update state + send Telegram update.
+Check ~/.claude/task-queue/instructions/${taskId}/ for queued user messages.${contextBlock}${extraContext}`;
 
   const child = spawn('claude', [
     '-p', prompt,
     '--dangerously-skip-permissions',
     '--session-id', sessionId,
     '--append-system-prompt-file', skillPath,
+    '--output-format', 'stream-json',
+    '--verbose',
   ], {
     detached: true,
     cwd: config.paths.teamLeadCwd,
@@ -271,19 +491,62 @@ Also check ~/.claude/task-queue/instructions/${taskId}/ for queued user instruct
   console.log(`[agent] New session created, PID: ${child.pid}, Session: ${sessionId}`);
   logStream.write(`[new-session] id=${sessionId}\n`);
 
+  // Parse stream-json for real-time visibility of agent actions
+  let stdoutBuf = '';
   child.stdout.on('data', (data) => {
-    const msg = data.toString().trim();
-    console.log(`[team-lead] ${msg}`);
-    logStream.write(`[stdout] ${msg}\n`);
+    stdoutBuf += data.toString();
+    const lines = stdoutBuf.split('\n');
+    stdoutBuf = lines.pop(); // keep incomplete line in buffer
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const evt = JSON.parse(line);
+        // stream-json format: {type:"assistant", message:{content:[{type:"tool_use",name,input}]}}
+        if (evt.type === 'assistant' && evt.message?.content) {
+          for (const block of evt.message.content) {
+            if (block.type === 'tool_use') {
+              const toolName = block.name || '?';
+              const input = block.input || {};
+              let detail = '';
+              if (toolName === 'Read') detail = input.file_path || '';
+              else if (toolName === 'Grep') detail = `${input.pattern} in ${input.path || '.'}`;
+              else if (toolName === 'Glob') detail = input.pattern || '';
+              else if (toolName === 'Bash') detail = (input.command || '').substring(0, 120);
+              else if (toolName === 'Write' || toolName === 'Edit') detail = input.file_path || '';
+              else if (toolName.startsWith('mcp__code-review-graph__')) detail = `${toolName.replace('mcp__code-review-graph__','')}(${JSON.stringify(input).substring(0,80)})`;
+              else detail = JSON.stringify(input).substring(0, 100);
+              console.log(`[agent:tool] ${toolName}: ${detail}`);
+              logStream.write(`[tool] ${toolName}: ${detail}\n`);
+            } else if (block.type === 'text' && block.text?.trim()) {
+              logStream.write(`[text] ${block.text.substring(0, 200)}\n`);
+            }
+          }
+        } else if (evt.type === 'result') {
+          logStream.write(`[result] cost=$${evt.cost_usd || '?'} duration=${evt.duration_ms || '?'}ms turns=${evt.num_turns || '?'}\n`);
+        }
+      } catch (e) {
+        if (line.trim().length > 5) {
+          logStream.write(`[raw] ${line.substring(0, 200)}\n`);
+        }
+      }
+    }
   });
   child.stderr.on('data', (data) => {
     const msg = data.toString().trim();
-    console.error(`[team-lead:err] ${msg}`);
-    logStream.write(`[stderr] ${msg}\n`);
+    if (msg) {
+      console.error(`[team-lead:err] ${msg}`);
+      logStream.write(`[stderr] ${msg}\n`);
+    }
   });
   child.on('exit', (code) => {
     console.log(`[team-lead] Initial message completed (code ${code}). Session ${sessionId} persists.`);
     logStream.write(`[exit] code=${code} (session persists)\n`);
+    if (code !== 0) {
+      console.log(`[resume] ${taskId}: exit code ${code} — not resuming (crash)`);
+      logStream.write(`[resume] skipped — exit code ${code}\n`);
+      return;
+    }
+    maybeAutoResume(taskId, logStream);
   });
 
   child.unref();
@@ -292,11 +555,36 @@ Also check ~/.claude/task-queue/instructions/${taskId}/ for queued user instruct
   taskSessions[taskId] = { sessionId, child, logStream };
   console.log(`[agent] Team lead log: ${logFile}`);
 
+  // Initialize state so /status works immediately (don't rely on agent calling this)
+  const state = require('./state-manager');
+  const taskFile = path.join(config.paths.taskQueue, 'approved', `${taskId}.json`) ||
+                   path.join(config.paths.taskQueue, 'in-progress', `${taskId}.json`);
+  let taskName = taskId;
+  try {
+    const taskData = JSON.parse(fs.readFileSync(
+      fs.existsSync(path.join(config.paths.taskQueue, 'approved', `${taskId}.json`))
+        ? path.join(config.paths.taskQueue, 'approved', `${taskId}.json`)
+        : path.join(config.paths.taskQueue, 'in-progress', `${taskId}.json`),
+      'utf8'
+    ));
+    taskName = taskData.name || taskData.taskName || taskId;
+  } catch (e) {}
+  state.updateTaskState(taskId, {
+    status: 'running',
+    name: taskName,
+    teamLeadStep: 'Step 0: Starting',
+    teamLeadDetail: 'Agent spawned, reading task details...',
+    startedAt: new Date().toISOString(),
+  });
+
   return child;
 }
 
 // Send a follow-up message to an existing session
 function sendToTeamLead(taskId, message) {
+  // Reset resume count on human message (fresh budget)
+  resetResumeCount(taskId);
+
   const session = taskSessions[taskId];
   if (!session || !session.sessionId) {
     console.log(`[agent] No session for ${taskId}, creating new one`);
@@ -489,6 +777,10 @@ Be concise. Only add genuinely useful learnings. Do NOT add fluff.`;
 // --- Approval Flow ---
 
 async function onTaskApproved(taskId) {
+  // Log the caller stack so we can trace ghost approvals
+  const stack = new Error().stack.split('\n').slice(1, 4).map(l => l.trim()).join(' <- ');
+  console.log(`[approve] onTaskApproved(${taskId}) called from: ${stack}`);
+
   // Move in queue
   moveTask(taskId, 'pending', 'approved');
 

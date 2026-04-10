@@ -12,6 +12,8 @@ const CACHE_FILES = {
   'dependency-graph.md':           path.join(SERVICES_MAP_DIR, 'dependency-graph.md'),
   'api-endpoint-index.md':         path.join(SERVICES_MAP_DIR, 'api-endpoint-index.md'),
   'contract-registry.md':          path.join(SERVICES_MAP_DIR, 'contract-registry.md'),
+  'field-catalog.md':              path.join(SERVICES_MAP_DIR, 'field-catalog.md'),
+  'data-source-discovery.md':      path.join(SERVICES_MAP_DIR, 'data-source-discovery.md'),
   'pattern-library.md':            path.join(process.env.HOME, '.claude/plugins/skills/team-lead/pattern-library.md'),
   'agent-performance-scores.md':   path.join(MEMORY_DIR, 'agent-performance-scores.md'),
   'structured-evolution-index.md': path.join(MEMORY_DIR, 'structured-evolution-index.md'),

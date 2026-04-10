@@ -14,6 +14,9 @@ const RETENTION_DAYS = {
   instructions: parseInt(process.env.RETENTION_INSTRUCTIONS_DAYS || '2', 10),
   metrics: parseInt(process.env.RETENTION_METRICS_DAYS || '90', 10),
   plans: parseInt(process.env.RETENTION_PLANS_DAYS || '30', 10),
+  ledger: parseInt(process.env.RETENTION_LEDGER_DAYS || '30', 10),
+  conversation: parseInt(process.env.RETENTION_CONVERSATION_DAYS || '30', 10),
+  'org-context': parseInt(process.env.RETENTION_ORG_CONTEXT_DAYS || '7', 10),
 };
 
 function daysToMs(days) {
@@ -113,6 +116,27 @@ function cleanup() {
   removed += cleanDir(
     path.join(config.paths.taskQueue, 'plans'),
     daysToMs(RETENTION_DAYS.plans),
+    now
+  );
+
+  // 8.5. Clean session ledgers
+  removed += cleanDir(
+    path.join(config.paths.taskQueue, 'ledger'),
+    daysToMs(RETENTION_DAYS.ledger),
+    now
+  );
+
+  // 8.6. Clean conversation logs
+  removed += cleanDir(
+    path.join(config.paths.taskQueue, 'conversation'),
+    daysToMs(RETENTION_DAYS.conversation),
+    now
+  );
+
+  // 8.7. Clean org-context
+  removed += cleanDir(
+    path.join(config.paths.taskQueue, 'org-context'),
+    daysToMs(RETENTION_DAYS['org-context']),
     now
   );
 

@@ -40,6 +40,12 @@ app.post('/webhook/clickup', async (req, res) => {
     // Handle task assignment
     if (event.event === 'taskAssigneeUpdated') {
       if (clickup.isAssignedToMe(event)) {
+        // Skip if agent already running for this task (prevents duplicate spawns on re-assignment)
+        if (clickup.hasActiveSession(taskId)) {
+          console.log(`[webhook] Task ${taskId} assigned to me — agent already running, skipping`);
+          return res.status(200).json({ success: true, skipped: 'agent_already_running' });
+        }
+
         console.log(`[webhook] Task ${taskId} assigned to me`);
 
         // Fetch full task details (with retry)
@@ -355,6 +361,7 @@ require('./org-context-extractor').registerOrgContextRoutes(app);
 registerCacheRoutes(app);
 registerStreamRoutes(app);
 registerFeedbackRoutes(app);
+require('./schema-discoverer').registerSchemaDiscoveryRoutes(app);
 
 // POST /api/telegram/ask-clarification — structured clarification request
 app.post('/api/telegram/ask-clarification', async (req, res) => {
@@ -405,6 +412,13 @@ async function start() {
     const r = cleanup();
     if (r > 0) console.log(`[cleanup] Removed ${r} stale files`);
   }, 6 * 60 * 60 * 1000);
+
+  // 0.25. Ensure ledger + conversation directories exist
+  const fs = require('fs');
+  const ledgerDir = path.join(config.paths.taskQueue, 'ledger');
+  const convDir = path.join(config.paths.taskQueue, 'conversation');
+  if (!fs.existsSync(ledgerDir)) fs.mkdirSync(ledgerDir, { recursive: true });
+  if (!fs.existsSync(convDir)) fs.mkdirSync(convDir, { recursive: true });
 
   // 0.5. Load skill file cache
   loadCache();
